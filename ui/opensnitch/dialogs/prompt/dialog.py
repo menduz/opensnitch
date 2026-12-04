@@ -15,6 +15,7 @@ from slugify import slugify
 
 from opensnitch.database.enums import RuleFieldNames
 from opensnitch.utils import Icons, logger
+from opensnitch.utils.beep import beep
 from opensnitch.utils.themes import Themes
 from opensnitch.desktop_parser import LinuxDesktopParser
 from opensnitch.config import Config
@@ -28,7 +29,8 @@ from . import (
     utils,
     constants,
     checksums as check_sums,
-    details
+    details,
+    keys
 )
 import opensnitch.proto as proto
 ui_pb2, ui_pb2_grpc = proto.import_()
@@ -59,7 +61,6 @@ class PromptDialog(QtWidgets.QDialog, uic.loadUiType(DIALOG_UI_PATH)[0]):
         self.setupUi(self)
         self.setWindowIcon(appicon)
         PromptDialog._dialogs.add(self)
-        self.installEventFilter(self)
 
         self._width = None
         self._height = None
@@ -135,7 +136,7 @@ class PromptDialog(QtWidgets.QDialog, uic.loadUiType(DIALOG_UI_PATH)[0]):
 
         self.allowButton.clicked.connect(lambda: self._on_action_clicked(Config.ACTION_ALLOW_IDX))
         self.allowButton.setIcon(self.allowIcon)
-        self.allowButton.setToolTip("Allow (Enter)")
+        self.allowButton.setToolTip("Allow (Ctrl+Enter; once: Ctrl+Shift+Enter)")
         self._allow_text = QC.translate("popups", "Allow")
         self._action_text = [
             QC.translate("popups", "Drop"),
@@ -152,7 +153,7 @@ class PromptDialog(QtWidgets.QDialog, uic.loadUiType(DIALOG_UI_PATH)[0]):
             self.actionButton.setText(self._action_text[self._default_action])
             self.actionButton.setIcon(self._action_icon[self._default_action])
         self.actionButton.clicked.connect(self._on_deny_btn_clicked)
-        self.actionButton.setToolTip("Drop (Esc)")
+        self.actionButton.setToolTip("Drop (Ctrl+Esc; once: Ctrl+Shift+Esc)")
         self.durationCombo.setToolTip("Duration (Ctrl+Tab to cycle)")
 
         bar = self.horizontalLayout
@@ -648,14 +649,80 @@ class PromptDialog(QtWidgets.QDialog, uic.loadUiType(DIALOG_UI_PATH)[0]):
     def set_default_action(self, action):
         self._default_action = action
 
+    _KEY_EVENTS = (QEvent.Type.KeyPress, QEvent.Type.KeyRelease, QEvent.Type.ShortcutOverride)
+
     def eventFilter(self, obj, event):
-        if event.type() == QEvent.Type.MouseButtonPress:
+        """The filter of the application while the pop-up is visible.
+
+        The key events of the pop-up and of its widgets go to
+        _key_event(), before the focused widget gets them: a focused
+        button must not get Space or Return.
+        """
+        etype = event.type()
+        if etype in self._KEY_EVENTS:
+            if obj.isWidgetType() and obj.window() is self:
+                return self._key_event(event)
+            return False
+        if etype == QEvent.Type.MouseButtonPress and obj is self:
             self.stop_countdown()
             return True
         return False
 
+    def _key_event(self, event):
+        """Do the action of the key (refer to keys.py). Return True when
+        the widgets must not get the event."""
+        key = event.key()
+        mods = event.modifiers()
+        etype = event.type()
+
+        if etype == QEvent.Type.ShortcutOverride:
+            # Accepted: Qt sends the key press, and starts no shortcut.
+            event.accept()
+            return True
+
+        if etype == QEvent.Type.KeyRelease:
+            if key in (QtCore.Qt.Key.Key_Control, QtCore.Qt.Key.Key_Shift):
+                self._set_once_mode(keys.once_mode(key, mods, False))
+            return True
+
+        action = keys.action(key, mods)
+        if action == keys.PASS:
+            return False
+        if action == keys.NOTHING:
+            if key in (QtCore.Qt.Key.Key_Control, QtCore.Qt.Key.Key_Shift):
+                self._set_once_mode(keys.once_mode(key, mods, True))
+        elif action == keys.BEEP:
+            # A key that stays down repeats: one beep only.
+            if not event.isAutoRepeat():
+                beep()
+        elif event.isAutoRepeat():
+            pass
+        elif action == keys.ALLOW:
+            self._on_action_clicked(Config.ACTION_ALLOW_IDX)
+        elif action == keys.DENY:
+            self._on_deny_btn_clicked(None)
+        elif action == keys.NEXT_DURATION:
+            idx = (self.durationCombo.currentIndex() + 1) % self.durationCombo.count()
+            self.durationCombo.setCurrentIndex(idx)
+            self.stop_countdown()
+            self._update_preview()
+        return True
+
+    def _set_once_mode(self, once):
+        if once == self._ctrl_once_engaged:
+            return
+        self._ctrl_once_engaged = once
+        if once:
+            self._saved_duration_idx = self.durationCombo.currentIndex()
+            self.durationCombo.setCurrentIndex(0)
+        else:
+            self.durationCombo.setCurrentIndex(self._saved_duration_idx)
+        self._update_once_visuals(once)
+        self._update_preview()
+
     def showEvent(self, event):
         super(PromptDialog, self).showEvent(event)
+        QtWidgets.QApplication.instance().installEventFilter(self)
         self.activateWindow()
         self.adjust_size()
         self.move_popup()
@@ -1113,45 +1180,12 @@ class PromptDialog(QtWidgets.QDialog, uic.loadUiType(DIALOG_UI_PATH)[0]):
 
         self._post_popup_plugins(con)
 
-    def keyPressEvent(self, event):
-        key = event.key()
-        mods = event.modifiers()
-        ctrl = bool(mods & QtCore.Qt.KeyboardModifier.ControlModifier)
-
-        if key == QtCore.Qt.Key.Key_Return or key == QtCore.Qt.Key.Key_Enter:
-            self._on_action_clicked(Config.ACTION_ALLOW_IDX)
-            return
-
-        if key == QtCore.Qt.Key.Key_Escape:
-            self._on_deny_btn_clicked(None)
-            return
-
-        if key == QtCore.Qt.Key.Key_Tab and ctrl:
-            idx = (self.durationCombo.currentIndex() + 1) % self.durationCombo.count()
-            self.durationCombo.setCurrentIndex(idx)
-            self.stop_countdown()
-            self._update_preview()
-            return
-
-        if key == QtCore.Qt.Key.Key_Control:
-            self._ctrl_once_engaged = True
-            self._saved_duration_idx = self.durationCombo.currentIndex()
-            self.durationCombo.setCurrentIndex(0)
-            self._update_once_visuals(True)
-            self._update_preview()
-            return
-
-        super(PromptDialog, self).keyPressEvent(event)
-
-    def keyReleaseEvent(self, event):
-        if event.key() == QtCore.Qt.Key.Key_Control:
-            self._ctrl_once_engaged = False
-            if hasattr(self, '_saved_duration_idx'):
-                self.durationCombo.setCurrentIndex(self._saved_duration_idx)
-            self._update_once_visuals(False)
-            self._update_preview()
-            return
-        super(PromptDialog, self).keyReleaseEvent(event)
+    def hideEvent(self, event):
+        QtWidgets.QApplication.instance().removeEventFilter(self)
+        # An answer with Ctrl+Shift hides the pop-up before the release of
+        # the keys.
+        self._set_once_mode(False)
+        super(PromptDialog, self).hideEvent(event)
 
     def _update_once_visuals(self, once_mode):
         # Dynamic property drives the QLabel#promptPreview[once="true"] rule in
